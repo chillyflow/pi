@@ -44,7 +44,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 	};
 });
 
-import type { BedrockOptions } from "../src/api/bedrock-converse-stream.ts";
+import { type BedrockOptions, clearBedrockClientCache } from "../src/api/bedrock-converse-stream.ts";
 import { stream as streamBedrock } from "../src/compat.ts";
 import { getBuiltinModel } from "../src/providers/all.ts";
 import type { Context, Model } from "../src/types.ts";
@@ -57,6 +57,7 @@ async function captureClientConfig(
 	model: Model<"bedrock-converse-stream">,
 	options: BedrockOptions = {},
 ): Promise<Record<string, unknown>> {
+	clearBedrockClientCache();
 	bedrockMock.constructorCalls.length = 0;
 	await streamBedrock(model, context, { cacheRetention: "none", ...options }).result();
 	expect(bedrockMock.constructorCalls).toHaveLength(1);

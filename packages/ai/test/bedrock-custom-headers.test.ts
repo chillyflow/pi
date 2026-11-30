@@ -13,12 +13,6 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 	class BedrockRuntimeServiceException extends Error {}
 
 	class BedrockRuntimeClient {
-		middlewareStack = {
-			add: (handler: MiddlewareHandler, opts: { step?: string; name?: string; priority?: string }) => {
-				bedrockMock.middlewareRegistrations.push({ handler, opts });
-			},
-		};
-
 		send(): Promise<never> {
 			return Promise.reject(new Error("mock send"));
 		}
@@ -26,6 +20,11 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 
 	class ConverseStreamCommand {
 		readonly input: unknown;
+		middlewareStack = {
+			add: (handler: MiddlewareHandler, opts: { step?: string; name?: string; priority?: string }) => {
+				bedrockMock.middlewareRegistrations.push({ handler, opts });
+			},
+		};
 
 		constructor(input: unknown) {
 			this.input = input;
@@ -52,7 +51,11 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 });
 
 import type { BedrockOptions } from "../src/api/bedrock-converse-stream.ts";
-import { stream as streamBedrock, streamSimple as streamSimpleBedrock } from "../src/api/bedrock-converse-stream.ts";
+import {
+	clearBedrockClientCache,
+	stream as streamBedrock,
+	streamSimple as streamSimpleBedrock,
+} from "../src/api/bedrock-converse-stream.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
 
@@ -83,6 +86,7 @@ function findCustomHeadersRegistration() {
 }
 
 beforeEach(() => {
+	clearBedrockClientCache();
 	bedrockMock.middlewareRegistrations.length = 0;
 });
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Agent as HttpsAgent } from "node:https";
 import {
 	BedrockRuntimeClient,
@@ -13,6 +14,7 @@ import {
 	type ContentBlockStopEvent,
 	ConversationRole,
 	ConverseStreamCommand,
+	type ConverseStreamCommandInput,
 	type ConverseStreamCommandOutput,
 	type ConverseStreamMetadataEvent,
 	ImageFormat,
@@ -25,10 +27,11 @@ import {
 } from "@aws-sdk/client-bedrock-runtime";
 import { type DefaultProviderInit, defaultProvider } from "@aws-sdk/credential-provider-node";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
-import type { BuildMiddleware, DeserializeMiddleware, DocumentType, HttpResponse, MetadataBearer } from "@smithy/types";
+import type { BuildMiddleware, DeserializeMiddleware, DocumentType, HttpResponse } from "@smithy/types";
 import { HttpProxyAgent } from "http-proxy-agent";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { calculateCost } from "../models.ts";
+import { registerSessionResourceCleanup } from "../session-resources.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -140,6 +143,117 @@ const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
 /** Matches the placeholder the Anthropic API path uses for redacted thinking. */
 const REDACTED_THINKING_PLACEHOLDER = "[Reasoning redacted]";
 
+const MAX_CACHED_BEDROCK_CLIENTS = 16;
+const BEDROCK_CLIENT_IDLE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedBedrockClient {
+	client: BedrockRuntimeClient;
+	idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const bedrockClientCache = new Map<string, CachedBedrockClient>();
+
+const BEDROCK_CREDENTIAL_ERROR_NAMES = new Set([
+	"ExpiredTokenException",
+	"ExpiredToken",
+	"UnrecognizedClientException",
+	"InvalidClientTokenId",
+	"InvalidSignatureException",
+	"SignatureDoesNotMatch",
+	"CredentialsProviderError",
+	"TokenProviderError",
+]);
+
+function destroyBedrockClient(client: BedrockRuntimeClient): void {
+	if (typeof client.destroy === "function") {
+		client.destroy();
+	}
+}
+
+function evictBedrockClient(key: string): void {
+	const existing = bedrockClientCache.get(key);
+	if (!existing) return;
+	if (existing.idleTimer) {
+		clearTimeout(existing.idleTimer);
+	}
+	bedrockClientCache.delete(key);
+	destroyBedrockClient(existing.client);
+}
+
+/** Destroy and clear all cached BedrockRuntimeClient instances. */
+export function clearBedrockClientCache(): void {
+	for (const key of [...bedrockClientCache.keys()]) {
+		evictBedrockClient(key);
+	}
+}
+
+registerSessionResourceCleanup((sessionId) => {
+	if (!sessionId) {
+		clearBedrockClientCache();
+	}
+});
+
+function scheduleBedrockIdleEviction(key: string, entry: CachedBedrockClient): void {
+	if (entry.idleTimer) {
+		clearTimeout(entry.idleTimer);
+	}
+	entry.idleTimer = setTimeout(() => {
+		if (bedrockClientCache.get(key) === entry) {
+			evictBedrockClient(key);
+		}
+	}, BEDROCK_CLIENT_IDLE_TTL_MS);
+	entry.idleTimer.unref?.();
+}
+
+function storeBedrockClient(key: string, client: BedrockRuntimeClient): void {
+	evictBedrockClient(key);
+	while (bedrockClientCache.size >= MAX_CACHED_BEDROCK_CLIENTS) {
+		const oldestKey = bedrockClientCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		evictBedrockClient(oldestKey);
+	}
+	const entry: CachedBedrockClient = { client };
+	bedrockClientCache.set(key, entry);
+	scheduleBedrockIdleEviction(key, entry);
+}
+
+function getOrCreateBedrockClient(
+	cacheKey: string,
+	create: () => BedrockRuntimeClient,
+): { client: BedrockRuntimeClient; reused: boolean } {
+	const existing = bedrockClientCache.get(cacheKey);
+	if (existing) {
+		bedrockClientCache.delete(cacheKey);
+		bedrockClientCache.set(cacheKey, existing);
+		scheduleBedrockIdleEviction(cacheKey, existing);
+		return { client: existing.client, reused: true };
+	}
+	const client = create();
+	storeBedrockClient(cacheKey, client);
+	return { client, reused: false };
+}
+
+function hashSecret(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
+
+function serializeBedrockUserAgent(userAgent: BedrockRuntimeClientConfig["customUserAgent"]): string {
+	if (!userAgent) return "";
+	if (typeof userAgent === "string") return userAgent;
+	return userAgent.map(([name, version]) => (version === undefined ? name : `${name}/${version}`)).join(" ");
+}
+
+function isBedrockCredentialError(error: unknown): boolean {
+	if (error instanceof Error && BEDROCK_CREDENTIAL_ERROR_NAMES.has(error.name)) {
+		return true;
+	}
+	if (error instanceof BedrockRuntimeServiceException) {
+		const status = (error as SdkErrorMetadata).$metadata?.httpStatusCode;
+		return status === 401 || status === 403;
+	}
+	return false;
+}
+
 export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> = (
 	model: Model<"bedrock-converse-stream">,
 	context: TranscriptContext,
@@ -176,10 +290,8 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 		// chain already prefers a configured profile over env keys, but only when
 		// `credentials` is not set on the client config. See #6957.
 		const optionsProfile = options.profile || options.env?.AWS_PROFILE;
-		const config: BedrockRuntimeClientConfig = {
-			profile: optionsProfile || getProviderEnvValue("AWS_PROFILE", options.env),
-			customUserAgent: bedrockUserAgent(options.identity),
-		};
+		const profile = optionsProfile || getProviderEnvValue("AWS_PROFILE", options.env);
+		const customUserAgent = bedrockUserAgent(options.identity);
 		const configuredRegion = getConfiguredBedrockRegion(options);
 		const hasAmbientConfiguredProfile = Boolean(getProviderEnvValue("AWS_PROFILE"));
 		const endpointRegion = getStandardBedrockEndpointRegion(model.baseUrl);
@@ -188,13 +300,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 			configuredRegion,
 			hasAmbientConfiguredProfile,
 		);
-
-		// Only pin standard AWS Bedrock runtime endpoints when no region or ambient AWS_PROFILE is configured.
-		// This preserves custom endpoints (VPC/proxy) from #3402 without forcing built-in
-		// catalog defaults such as us-east-1 to override AWS_REGION/AWS_PROFILE.
-		if (useExplicitEndpoint) {
-			config.endpoint = model.baseUrl;
-		}
+		const endpoint = useExplicitEndpoint ? model.baseUrl : undefined;
 
 		// Resolve bearer token for Bedrock API key auth.
 		const skipAuth = getProviderEnvValue("AWS_BEDROCK_SKIP_AUTH", options.env) === "1";
@@ -205,25 +311,31 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 			undefined;
 		const useBearerToken = bearerToken !== undefined && !skipAuth;
 
+		const isNodeRuntime = typeof process !== "undefined" && Boolean(process.versions?.node || process.versions?.bun);
+		let resolvedRegion: string | undefined;
+		let explicitCredentials: ExplicitBedrockCredentials | undefined;
+		let proxyUrl: URL | undefined;
+		let forceHttp1 = false;
+
 		// in Node.js/Bun environment only
-		if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
+		if (isNodeRuntime) {
 			// Region resolution: ARN-embedded > explicit option > env vars > SDK default chain.
 			// When the model ID is an inference profile ARN, extract the region from it.
 			// This avoids conflicts with AWS_REGION set for other services.
 			const arnRegionMatch = model.id.match(/^arn:aws(?:-[a-z0-9-]+)?:bedrock:([a-z0-9-]+):/);
 			if (arnRegionMatch) {
-				config.region = arnRegionMatch[1];
+				resolvedRegion = arnRegionMatch[1];
 			} else if (configuredRegion) {
-				config.region = configuredRegion;
+				resolvedRegion = configuredRegion;
 			} else if (endpointRegion && useExplicitEndpoint) {
-				config.region = endpointRegion;
+				resolvedRegion = endpointRegion;
 			} else if (!hasAmbientConfiguredProfile) {
-				config.region = "us-east-1";
+				resolvedRegion = "us-east-1";
 			}
 
 			// Support proxies that don't need authentication
 			if (skipAuth) {
-				config.credentials = {
+				explicitCredentials = {
 					accessKeyId: "dummy-access-key",
 					secretAccessKey: "dummy-secret-key",
 				};
@@ -231,41 +343,97 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 
 			const credentials = getConfiguredBedrockCredentials(options.env);
 			if (!skipAuth && credentials && !optionsProfile) {
-				config.credentials = credentials;
+				explicitCredentials = credentials;
 			}
 
-			const proxyUrl = resolveHttpProxyUrlForTarget(model.baseUrl, options.env);
-			if (proxyUrl) {
-				// Bedrock runtime uses NodeHttp2Handler by default since v3.798.0, which is based
-				// on `http2` module and has no support for http agent.
-				// Use NodeHttpHandler to support HTTP(S) proxy agents.
-				const requestHandler = new NodeHttpHandler({
-					httpAgent: new HttpProxyAgent(proxyUrl),
-					httpsAgent: new HttpsProxyAgent(proxyUrl) as unknown as HttpsAgent,
-				});
-				config.requestHandler = requestHandler;
-				// The default credential chain builds its own SSO and SSO OIDC clients, which do
-				// not inherit the Bedrock client's request handler (#12353). The SDK uses this
-				// chain only when `credentials` is unset, so explicit keys keep their precedence.
-				// Those are static (env keys, skip-auth dummies) and make no requests, so they
-				// need no proxy.
-				config.credentialDefaultProvider = (init: DefaultProviderInit) =>
-					defaultProvider({ ...init, clientConfig: { ...init.clientConfig, requestHandler } });
-			} else if (getProviderEnvValue("AWS_BEDROCK_FORCE_HTTP1", options.env) === "1") {
-				// Some custom endpoints require HTTP/1.1 instead of HTTP/2
-				config.requestHandler = new NodeHttpHandler();
+			proxyUrl = resolveHttpProxyUrlForTarget(model.baseUrl, options.env);
+			if (!proxyUrl && getProviderEnvValue("AWS_BEDROCK_FORCE_HTTP1", options.env) === "1") {
+				forceHttp1 = true;
 			}
 		} else {
 			// Non-Node environment (browser): fall back to us-east-1 since
 			// there's no config file resolution available.
-			config.region =
+			resolvedRegion =
 				configuredRegion || (endpointRegion && useExplicitEndpoint ? endpointRegion : undefined) || "us-east-1";
 		}
 
-		if (useBearerToken) {
-			config.token = { token: bearerToken };
-			config.authSchemePreference = ["httpBearerAuth"];
-		}
+		const credentialsHash = explicitCredentials
+			? hashSecret(
+					`${explicitCredentials.accessKeyId}\0${explicitCredentials.secretAccessKey}\0${explicitCredentials.sessionToken ?? ""}`,
+				)
+			: "";
+		const bearerHash = useBearerToken && bearerToken ? hashSecret(bearerToken) : "";
+		const cacheKey = [
+			resolvedRegion ?? "",
+			profile ?? "",
+			endpoint ?? "",
+			proxyUrl?.toString() ?? "",
+			forceHttp1 ? "1" : "0",
+			skipAuth ? "1" : "0",
+			serializeBedrockUserAgent(customUserAgent),
+			credentialsHash,
+			bearerHash,
+			getProviderEnvValue("AWS_CONFIG_FILE", options.env) ?? "",
+			getProviderEnvValue("AWS_SHARED_CREDENTIALS_FILE", options.env) ?? "",
+			getProviderEnvValue("AWS_ENDPOINT_URL_SSO", options.env) ?? "",
+			getProviderEnvValue("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", options.env) ?? "",
+			getProviderEnvValue("AWS_CONTAINER_CREDENTIALS_FULL_URI", options.env) ?? "",
+			getProviderEnvValue("AWS_WEB_IDENTITY_TOKEN_FILE", options.env) ?? "",
+			getProviderEnvValue("AWS_ROLE_ARN", options.env) ?? "",
+		].join("\x1f");
+
+		const createConfiguredClient = (ignoreCredentialCache: boolean): BedrockRuntimeClient => {
+			const config: BedrockRuntimeClientConfig = {
+				profile,
+				customUserAgent,
+			};
+			if (endpoint !== undefined) {
+				config.endpoint = endpoint;
+			}
+			if (resolvedRegion !== undefined) {
+				config.region = resolvedRegion;
+			}
+			if (explicitCredentials !== undefined) {
+				config.credentials = explicitCredentials;
+			}
+			if (isNodeRuntime) {
+				if (proxyUrl) {
+					// Bedrock runtime uses NodeHttp2Handler by default since v3.798.0, which is based
+					// on `http2` module and has no support for http agent.
+					// Use NodeHttpHandler to support HTTP(S) proxy agents.
+					const requestHandler = new NodeHttpHandler({
+						httpAgent: new HttpProxyAgent(proxyUrl),
+						httpsAgent: new HttpsProxyAgent(proxyUrl) as unknown as HttpsAgent,
+					});
+					config.requestHandler = requestHandler;
+					// The default credential chain builds its own SSO and SSO OIDC clients, which do
+					// not inherit the Bedrock client's request handler (#12353). The SDK uses this
+					// chain only when `credentials` is unset, so explicit keys keep their precedence.
+					// Those are static (env keys, skip-auth dummies) and make no requests, so they
+					// need no proxy.
+					config.credentialDefaultProvider = (init: DefaultProviderInit) =>
+						defaultProvider({
+							...init,
+							...(ignoreCredentialCache ? { ignoreCache: true } : {}),
+							clientConfig: { ...init.clientConfig, requestHandler },
+						});
+				} else {
+					if (forceHttp1) {
+						// Some custom endpoints require HTTP/1.1 instead of HTTP/2
+						config.requestHandler = new NodeHttpHandler();
+					}
+					if (ignoreCredentialCache && !explicitCredentials && !useBearerToken) {
+						config.credentialDefaultProvider = (init: DefaultProviderInit) =>
+							defaultProvider({ ...init, ignoreCache: true });
+					}
+				}
+			}
+			if (useBearerToken) {
+				config.token = { token: bearerToken };
+				config.authSchemePreference = ["httpBearerAuth"];
+			}
+			return new BedrockRuntimeClient(config);
+		};
 
 		// Kept outside the try so the catch can still correlate a mid-stream failure:
 		// exceptions delivered as stream events carry no HTTP metadata of their own.
@@ -273,22 +441,15 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 
 		try {
 			const supportsStrictMode = model.compat?.supportsStrictMode ?? false;
-			const client = new BedrockRuntimeClient(config);
+			let { client, reused: reusedClient } = getOrCreateBedrockClient(cacheKey, () => createConfiguredClient(false));
 			let observedRawResponse = false;
-			if (options.onResponse) {
-				addResponseHeadersMiddleware(client, options.onResponse, model, () => {
-					observedRawResponse = true;
-				});
-			}
 			const customHeaders = providerHeadersToRecord(options.headers);
-			if (customHeaders) {
-				addCustomHeadersMiddleware(client, customHeaders);
-			}
 			const cacheRetention = resolveCacheRetention(options.cacheRetention, options.env);
 			const inferenceMaxTokens = options.maxTokens ?? (isAnthropicClaudeModel(model) ? model.maxTokens : undefined);
 			const initialSystemMessage = getInitialSystemMessage(normalizedContext.messages);
 			const initialSystemPrompt = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : undefined;
 			let disablePreferredStrictTools = hasExceededStrictToolLimits(options.sessionId);
+			let retriedExpiredCredentials = false;
 			let response: ConverseStreamCommandOutput;
 			for (;;) {
 				const tools = convertToolConfig(
@@ -313,10 +474,29 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 				if (nextCommandInput !== undefined) {
 					commandInput = nextCommandInput as typeof commandInput;
 				}
+				const command = new ConverseStreamCommand(commandInput);
+				if (options.onResponse) {
+					addResponseHeadersMiddleware(command, options.onResponse, model, () => {
+						observedRawResponse = true;
+					});
+				}
+				if (customHeaders) {
+					addCustomHeadersMiddleware(command, customHeaders);
+				}
 				try {
-					response = await client.send(new ConverseStreamCommand(commandInput), { abortSignal: options.signal });
+					response = await client.send(command, { abortSignal: options.signal });
 					break;
 				} catch (error) {
+					if (!options.signal?.aborted && isBedrockCredentialError(error)) {
+						evictBedrockClient(cacheKey);
+						if (reusedClient && !retriedExpiredCredentials) {
+							retriedExpiredCredentials = true;
+							reusedClient = false;
+							client = createConfiguredClient(true);
+							storeBedrockClient(cacheKey, client);
+							continue;
+						}
+					}
 					// Bedrock checks the tool schemas before it starts the stream, so a retry never repeats streamed output.
 					if (
 						options.signal?.aborted ||
@@ -537,20 +717,21 @@ function bedrockUserAgent(identity: ClientIdentity | undefined): string | [strin
  * SigV4 / auth headers (`x-amz-*`, `authorization`, `host`) are silently skipped;
  * all other caller headers override any existing same-named header on the request.
  */
-function addCustomHeadersMiddleware(client: BedrockRuntimeClient, headers: Record<string, string>): void {
-	const middleware: BuildMiddleware<object, MetadataBearer> = (next) => async (args) => {
-		const request = args.request;
-		if (request && typeof request === "object" && "headers" in request) {
-			const requestHeaders = (request as { headers: Record<string, string> }).headers;
-			for (const [key, value] of Object.entries(headers)) {
-				if (!isReservedHeader(key)) {
-					requestHeaders[key] = value;
+function addCustomHeadersMiddleware(command: ConverseStreamCommand, headers: Record<string, string>): void {
+	const middleware: BuildMiddleware<ConverseStreamCommandInput, ConverseStreamCommandOutput> =
+		(next) => async (args) => {
+			const request = args.request;
+			if (request && typeof request === "object" && "headers" in request) {
+				const requestHeaders = (request as { headers: Record<string, string> }).headers;
+				for (const [key, value] of Object.entries(headers)) {
+					if (!isReservedHeader(key)) {
+						requestHeaders[key] = value;
+					}
 				}
 			}
-		}
-		return next(args);
-	};
-	client.middlewareStack.add(middleware, { step: "build", name: "pi-ai-custom-headers", priority: "low" });
+			return next(args);
+		};
+	command.middlewareStack.add(middleware, { step: "build", name: "pi-ai-custom-headers", priority: "low" });
 }
 
 function isSmithyHttpResponse(response: unknown): response is HttpResponse {
@@ -571,21 +752,22 @@ function toProviderResponse(response: unknown): ProviderResponse | undefined {
  * after the SDK receives the response but before the event stream is consumed.
  */
 function addResponseHeadersMiddleware(
-	client: BedrockRuntimeClient,
+	command: ConverseStreamCommand,
 	onResponse: NonNullable<BedrockOptions["onResponse"]>,
 	model: Model<"bedrock-converse-stream">,
 	onObserved: () => void,
 ): void {
-	const middleware: DeserializeMiddleware<object, MetadataBearer> = (next) => async (args) => {
-		const result = await next(args);
-		const providerResponse = toProviderResponse(result.response);
-		if (providerResponse) {
-			onObserved();
-			await onResponse(providerResponse, model);
-		}
-		return result;
-	};
-	client.middlewareStack.add(middleware, { step: "deserialize", name: "pi-ai-response-headers" });
+	const middleware: DeserializeMiddleware<ConverseStreamCommandInput, ConverseStreamCommandOutput> =
+		(next) => async (args) => {
+			const result = await next(args);
+			const providerResponse = toProviderResponse(result.response);
+			if (providerResponse) {
+				onObserved();
+				await onResponse(providerResponse, model);
+			}
+			return result;
+		};
+	command.middlewareStack.add(middleware, { step: "deserialize", name: "pi-ai-response-headers" });
 }
 
 export const streamSimple: StreamFunction<"bedrock-converse-stream", SimpleStreamOptions> = (
@@ -1267,7 +1449,13 @@ function getConfiguredBedrockRegion(options: BedrockOptions): string | undefined
 	);
 }
 
-function getConfiguredBedrockCredentials(env?: ProviderEnv): BedrockRuntimeClientConfig["credentials"] | undefined {
+interface ExplicitBedrockCredentials {
+	readonly accessKeyId: string;
+	readonly secretAccessKey: string;
+	readonly sessionToken?: string;
+}
+
+function getConfiguredBedrockCredentials(env?: ProviderEnv): ExplicitBedrockCredentials | undefined {
 	const accessKeyId = getProviderEnvValue("AWS_ACCESS_KEY_ID", env);
 	const secretAccessKey = getProviderEnvValue("AWS_SECRET_ACCESS_KEY", env);
 	if (!accessKeyId || !secretAccessKey) {

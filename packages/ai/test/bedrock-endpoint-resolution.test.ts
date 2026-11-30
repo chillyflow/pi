@@ -44,7 +44,7 @@ vi.mock("@aws-sdk/client-bedrock-runtime", () => {
 	};
 });
 
-import type { BedrockOptions } from "../src/api/bedrock-converse-stream.ts";
+import { type BedrockOptions, clearBedrockClientCache } from "../src/api/bedrock-converse-stream.ts";
 import { getModel, stream as streamBedrock } from "../src/compat.ts";
 import type { Context, Model } from "../src/types.ts";
 
@@ -57,6 +57,7 @@ const originalAwsDefaultRegion = process.env.AWS_DEFAULT_REGION;
 const originalAwsProfile = process.env.AWS_PROFILE;
 
 beforeEach(() => {
+	clearBedrockClientCache();
 	bedrockMock.constructorCalls.length = 0;
 	delete process.env.AWS_REGION;
 	delete process.env.AWS_DEFAULT_REGION;

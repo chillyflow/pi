@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearBedrockClientCache } from "../src/api/bedrock-converse-stream.ts";
 import { stream as streamBedrock } from "../src/compat.ts";
 import { getBuiltinModel } from "../src/providers/all.ts";
 import type { Context } from "../src/types.ts";
@@ -82,6 +83,7 @@ describe("bedrock proxy credentials", () => {
 	});
 
 	afterEach(async () => {
+		clearBedrockClientCache();
 		vi.unstubAllEnvs();
 		rmSync(awsDir, { recursive: true, force: true });
 		await new Promise<void>((resolve) => proxy.close(() => resolve()));
