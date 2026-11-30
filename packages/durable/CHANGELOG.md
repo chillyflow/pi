@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Indexed strings (task kinds, submission request IDs, document kinds and keys) are stored as plain text instead of JSON string literals, so hand-written queries say `kind = 'pi.tool'`. `SqliteStorage` migrates existing rows with schema version 3. `StoreStorage` migrates its `tasks` and `submissions` tables to version 2, and rewrites its document addresses in `chord_documents` each time it opens a store that still has encoded ones. A Session commit is rejected when it writes a kind, request ID or document key containing a lone surrogate or NUL, an empty request ID or document key, or a kind or document key starting with `"`.
+
 ### Fixed
 
 - `SqliteStorage`'s scans (conversations, entries, tasks, submissions, documents) bind their limit as Chord's `BOUND_LIMIT`, so SQLite no longer compiles them at every call ([ERNDL-1297](https://linear.app/earendil/issue/ERNDL-1297)).
