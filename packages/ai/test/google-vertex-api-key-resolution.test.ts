@@ -45,7 +45,7 @@ vi.mock("@google/genai", () => {
 	};
 });
 
-import { stream as streamGoogleVertex } from "../src/api/google-vertex.ts";
+import { clearGoogleVertexClientCache, stream as streamGoogleVertex } from "../src/api/google-vertex.ts";
 import { getModel, normalizeContext } from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
 import { formatUserAgent } from "../src/utils/identity.ts";
@@ -59,6 +59,7 @@ const context = normalizeContext({
 const originalGoogleCloudApiKey = process.env.GOOGLE_CLOUD_API_KEY;
 
 beforeEach(() => {
+	clearGoogleVertexClientCache();
 	googleGenAiMock.constructorCalls.length = 0;
 	delete process.env.GOOGLE_CLOUD_API_KEY;
 });

@@ -7,6 +7,7 @@ import {
 	type ThinkingConfig,
 } from "@google/genai";
 import { calculateCost, clampThinkingLevel } from "../models.ts";
+import { registerSessionResourceCleanup } from "../session-resources.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -64,6 +65,98 @@ export interface GoogleVertexOptions extends StreamOptions {
 const API_VERSION = "v1";
 const GCP_VERTEX_CREDENTIALS_MARKER = "gcp-vertex-credentials";
 
+const MAX_CACHED_VERTEX_CLIENTS = 16;
+const VERTEX_CLIENT_IDLE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedVertexClient {
+	client: GoogleGenAI;
+	fetch: FetchFunction;
+	idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const vertexClientCache = new Map<string, CachedVertexClient>();
+
+function evictVertexClient(key: string): void {
+	const existing = vertexClientCache.get(key);
+	if (!existing) return;
+	if (existing.idleTimer) {
+		clearTimeout(existing.idleTimer);
+	}
+	vertexClientCache.delete(key);
+}
+
+/** Clear all cached Vertex GoogleGenAI client instances. */
+export function clearGoogleVertexClientCache(): void {
+	for (const key of [...vertexClientCache.keys()]) {
+		evictVertexClient(key);
+	}
+}
+
+registerSessionResourceCleanup((sessionId) => {
+	if (!sessionId) {
+		clearGoogleVertexClientCache();
+	}
+});
+
+function scheduleVertexIdleEviction(key: string, entry: CachedVertexClient): void {
+	if (entry.idleTimer) {
+		clearTimeout(entry.idleTimer);
+	}
+	entry.idleTimer = setTimeout(() => {
+		if (vertexClientCache.get(key) === entry) {
+			evictVertexClient(key);
+		}
+	}, VERTEX_CLIENT_IDLE_TTL_MS);
+	entry.idleTimer.unref?.();
+}
+
+function getOrCreateVertexClient(
+	cacheKey: string,
+	effectiveFetch: FetchFunction,
+	create: () => GoogleGenAI,
+): GoogleGenAI {
+	const existing = vertexClientCache.get(cacheKey);
+	if (existing) {
+		if (existing.fetch === effectiveFetch) {
+			vertexClientCache.delete(cacheKey);
+			vertexClientCache.set(cacheKey, existing);
+			scheduleVertexIdleEviction(cacheKey, existing);
+			return existing.client;
+		}
+		evictVertexClient(cacheKey);
+	}
+
+	while (vertexClientCache.size >= MAX_CACHED_VERTEX_CLIENTS) {
+		const oldestKey = vertexClientCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		evictVertexClient(oldestKey);
+	}
+
+	const client = create();
+	const entry: CachedVertexClient = { client, fetch: effectiveFetch };
+	vertexClientCache.set(cacheKey, entry);
+	scheduleVertexIdleEviction(cacheKey, entry);
+	return client;
+}
+
+async function hashVertexSecret(value: string): Promise<string> {
+	const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function serializeVertexHeaders(headers: Record<string, string> | undefined): string {
+	if (!headers) return "";
+	return Object.entries(headers)
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([k, v]) => `${k}\x1f${v}`)
+		.join("\x1e");
+}
+
+function isVertexAuthError(error: unknown): boolean {
+	const norm = normalizeProviderError(error);
+	return norm.status === 401 || norm.status === 403 || /\bunauthenticated\b/i.test(norm.message);
+}
+
 // Counter for generating unique tool call IDs
 let toolCallCounter = 0;
 
@@ -94,20 +187,33 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 			timestamp: Date.now(),
 		};
 
+		let clientCacheKey: string | undefined;
+		let streamStarted = false;
+
 		try {
 			const apiKey = resolveApiKey(options);
-			// Create the client using either a Vertex API key, if provided, or ADC with project and location
-			const client = apiKey
-				? createClientWithApiKey(model, apiKey, options?.headers, options?.identity, options?.fetch)
-				: createClient(
-						model,
-						resolveProject(options),
-						resolveLocation(options),
-						options?.headers,
-						options?.env,
-						options?.identity,
-						options?.fetch,
-					);
+			const httpOptions = buildHttpOptions(model, options?.headers, options?.identity, options?.fetch);
+			const effectiveFetch = httpOptions.fetch ?? globalThis.fetch;
+			const serializedHeaders = serializeVertexHeaders(httpOptions.headers);
+			const baseKeyParts = [httpOptions.baseUrl ?? "", httpOptions.apiVersion ?? API_VERSION, serializedHeaders];
+
+			let client: GoogleGenAI;
+			if (apiKey) {
+				clientCacheKey = ["api-key", await hashVertexSecret(apiKey), ...baseKeyParts].join("\x1f");
+				client = getOrCreateVertexClient(clientCacheKey, effectiveFetch, () =>
+					createClientWithApiKey(apiKey, httpOptions),
+				);
+			} else {
+				const project = resolveProject(options);
+				const location = resolveLocation(options);
+				const googleAuthOptions = buildGoogleAuthOptions(options?.env);
+				clientCacheKey = ["adc", project, location, googleAuthOptions?.keyFilename ?? "", ...baseKeyParts].join(
+					"\x1f",
+				);
+				client = getOrCreateVertexClient(clientCacheKey, effectiveFetch, () =>
+					createClient(project, location, googleAuthOptions, httpOptions),
+				);
+			}
 			let params = buildParams(model, normalizedContext, options);
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
@@ -119,6 +225,7 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 				options,
 			);
 
+			streamStarted = true;
 			stream.push({ type: "start", partial: output });
 			let currentBlock: TextContent | ThinkingContent | null = null;
 			let receivedChunkCount = 0;
@@ -315,6 +422,9 @@ export const stream: StreamFunction<"google-vertex", GoogleVertexOptions> = (
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			if (!streamStarted && clientCacheKey && isVertexAuthError(error)) {
+				evictVertexClient(clientCacheKey);
+			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
 			stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -370,37 +480,27 @@ export const streamSimple: StreamFunction<"google-vertex", SimpleStreamOptions> 
 };
 
 function createClient(
-	model: Model<"google-vertex">,
 	project: string,
 	location: string,
-	optionsHeaders?: ProviderHeaders,
-	env?: ProviderEnv,
-	identity?: ClientIdentity,
-	fetch?: FetchFunction,
+	googleAuthOptions: { keyFilename: string } | undefined,
+	httpOptions: HttpOptions,
 ): GoogleGenAI {
-	const googleAuthOptions = buildGoogleAuthOptions(env);
 	return new GoogleGenAI({
 		vertexai: true,
 		project,
 		location,
 		apiVersion: API_VERSION,
 		...(googleAuthOptions ? { googleAuthOptions } : {}),
-		httpOptions: buildHttpOptions(model, optionsHeaders, identity, fetch),
+		httpOptions,
 	});
 }
 
-function createClientWithApiKey(
-	model: Model<"google-vertex">,
-	apiKey: string,
-	optionsHeaders?: ProviderHeaders,
-	identity?: ClientIdentity,
-	fetch?: FetchFunction,
-): GoogleGenAI {
+function createClientWithApiKey(apiKey: string, httpOptions: HttpOptions): GoogleGenAI {
 	return new GoogleGenAI({
 		vertexai: true,
 		apiKey,
 		apiVersion: API_VERSION,
-		httpOptions: buildHttpOptions(model, optionsHeaders, identity, fetch),
+		httpOptions,
 	});
 }
 
