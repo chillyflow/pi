@@ -4,6 +4,9 @@ import * as undici from "undici";
 export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
 // Node's 250ms default can terminate valid connection attempts on high-latency routes.
 const DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS = 2_000;
+// Undici defaults to 4s idle keep-alive on hosts that omit an HTTP/1.1 Keep-Alive header.
+// 55s avoids reconnects across tool calls and turns while staying under 60s LB/proxy timeouts.
+const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS = 55_000;
 
 export const HTTP_IDLE_TIMEOUT_CHOICES = [
 	{ label: "30 sec", timeoutMs: 30_000 },
@@ -89,6 +92,7 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 			// Keep HTTP origins on CONNECT tunnels as they were before Undici 8.7.
 			proxyTunnel: true,
 			bodyTimeout: normalizedTimeoutMs,
+			keepAliveTimeout: DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS,
 			connect: {
 				autoSelectFamilyAttemptTimeout: DEFAULT_AUTO_SELECT_FAMILY_ATTEMPT_TIMEOUT_MS,
 			},

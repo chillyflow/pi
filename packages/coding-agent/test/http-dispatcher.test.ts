@@ -168,4 +168,34 @@ describe("http dispatcher", () => {
 		expect(connectSpy.mock.calls[0]?.[0]).not.toHaveProperty("autoSelectFamily");
 		expect(net.getDefaultAutoSelectFamilyAttemptTimeout()).toBe(originalAttemptTimeoutMs);
 	});
+
+	it("reuses idle HTTP connections past undici's 4s default keep-alive timeout", async () => {
+		let connectionCount = 0;
+		const origin = http.createServer((_request, response) => {
+			response.end("ok");
+		});
+		origin.keepAliveTimeout = 60_000;
+		origin.on("connection", () => {
+			connectionCount += 1;
+		});
+		await new Promise<void>((resolve) => origin.listen(0, "127.0.0.1", resolve));
+		const originAddress = origin.address();
+		if (!originAddress || typeof originAddress === "string") {
+			throw new Error("Origin did not bind to a TCP port");
+		}
+
+		configureHttpDispatcher();
+		const dispatcher = undici.getGlobalDispatcher();
+		try {
+			const originUrl = `http://127.0.0.1:${originAddress.port}/v1/messages`;
+			await expect(undici.fetch(originUrl).then((response) => response.text())).resolves.toBe("ok");
+			await new Promise<void>((resolve) => setTimeout(resolve, 4_300));
+			await expect(undici.fetch(originUrl).then((response) => response.text())).resolves.toBe("ok");
+			expect(connectionCount).toBe(1);
+		} finally {
+			await dispatcher.close();
+			undici.setGlobalDispatcher(originalDispatcher);
+			await new Promise<void>((resolve) => origin.close(() => resolve()));
+		}
+	}, 15_000);
 });
