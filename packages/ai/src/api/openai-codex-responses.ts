@@ -350,6 +350,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							throw new Error("Request was aborted");
 						}
 						assertSuccessfulOutput(output);
+						recordWebSocketSuccess(cacheSessionId);
 						stream.push({
 							type: "done",
 							reason: output.stopReason,
@@ -927,9 +928,17 @@ export interface OpenAICodexWebSocketDebugStats {
 	lastWebSocketError?: string;
 }
 
+interface WebSocketFallbackState {
+	retryAt: number;
+	consecutiveFailures: number;
+}
+
+const WEBSOCKET_FALLBACK_INITIAL_BACKOFF_MS = 30_000;
+const WEBSOCKET_FALLBACK_MAX_BACKOFF_MS = 300_000;
+
 const websocketSessionCache = new Map<string, Map<string, CachedWebSocketConnection>>();
 const websocketDebugStats = new Map<string, OpenAICodexWebSocketDebugStats>();
-const websocketSseFallbackSessions = new Set<string>();
+const websocketSseFallbackSessions = new Map<string, WebSocketFallbackState>();
 
 function getOrCreateWebSocketDebugStats(sessionId: string): OpenAICodexWebSocketDebugStats {
 	let stats = websocketDebugStats.get(sessionId);
@@ -953,7 +962,13 @@ function getOrCreateWebSocketDebugStats(sessionId: string): OpenAICodexWebSocket
 
 export function getOpenAICodexWebSocketDebugStats(sessionId: string): OpenAICodexWebSocketDebugStats | undefined {
 	const stats = websocketDebugStats.get(sessionId);
-	return stats ? { ...stats } : undefined;
+	if (!stats) return undefined;
+	return {
+		...stats,
+		...(stats.websocketFallbackActive !== undefined
+			? { websocketFallbackActive: isWebSocketSseFallbackActive(sessionId) }
+			: {}),
+	};
 }
 
 export function resetOpenAICodexWebSocketDebugStats(sessionId?: string): void {
@@ -974,18 +989,22 @@ export function closeOpenAICodexWebSocketSessions(sessionId?: string): void {
 	if (sessionId) {
 		for (const entry of websocketSessionCache.get(sessionId)?.values() ?? []) closeEntry(entry);
 		websocketSessionCache.delete(sessionId);
+		websocketSseFallbackSessions.delete(sessionId);
 		return;
 	}
 	for (const accountEntries of websocketSessionCache.values()) {
 		for (const entry of accountEntries.values()) closeEntry(entry);
 	}
 	websocketSessionCache.clear();
+	websocketSseFallbackSessions.clear();
 }
 
 registerSessionResourceCleanup(closeOpenAICodexWebSocketSessions);
 
 function isWebSocketSseFallbackActive(sessionId: string | undefined): boolean {
-	return sessionId ? websocketSseFallbackSessions.has(sessionId) : false;
+	if (!sessionId) return false;
+	const state = websocketSseFallbackSessions.get(sessionId);
+	return state !== undefined && Date.now() < state.retryAt;
 }
 
 function recordWebSocketSseFallback(sessionId: string | undefined): void {
@@ -997,12 +1016,29 @@ function recordWebSocketSseFallback(sessionId: string | undefined): void {
 
 function recordWebSocketFailure(sessionId: string | undefined, error: unknown): void {
 	if (!sessionId) return;
-	websocketSseFallbackSessions.add(sessionId);
+	const consecutiveFailures = (websocketSseFallbackSessions.get(sessionId)?.consecutiveFailures ?? 0) + 1;
+	const backoffMs = Math.min(
+		WEBSOCKET_FALLBACK_INITIAL_BACKOFF_MS * 2 ** (consecutiveFailures - 1),
+		WEBSOCKET_FALLBACK_MAX_BACKOFF_MS,
+	);
+	websocketSseFallbackSessions.set(sessionId, {
+		retryAt: Date.now() + backoffMs,
+		consecutiveFailures,
+	});
 
 	const stats = getOrCreateWebSocketDebugStats(sessionId);
 	stats.websocketFailures++;
 	stats.lastWebSocketError = formatThrownValue(error);
 	stats.websocketFallbackActive = true;
+}
+
+function recordWebSocketSuccess(sessionId: string | undefined): void {
+	if (!sessionId) return;
+	websocketSseFallbackSessions.delete(sessionId);
+	const stats = websocketDebugStats.get(sessionId);
+	if (stats) {
+		stats.websocketFallbackActive = false;
+	}
 }
 
 type WebSocketConstructor = new (

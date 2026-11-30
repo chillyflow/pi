@@ -3208,4 +3208,271 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(codexRequests).toBe(4);
 	});
+
+	it("recovers from temporary websocket SSE fallback after cooldown instead of downgrading permanently", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(1_000_000);
+		const token = mockToken();
+		const encoder = new TextEncoder();
+		const sse = buildSSEPayload({ status: "completed" });
+		let wsAttempts = 0;
+		let wsShouldFail = true;
+
+		class MockWebSocket extends EventTarget {
+			static OPEN = 1;
+			readyState = MockWebSocket.OPEN;
+
+			constructor() {
+				super();
+				wsAttempts++;
+				queueMicrotask(() => {
+					if (wsShouldFail) {
+						this.dispatchEvent(new Event("error"));
+						return;
+					}
+					this.dispatchEvent(new Event("open"));
+				});
+			}
+
+			send(): void {
+				queueMicrotask(() => {
+					this.dispatchEvent(
+						Object.assign(new Event("message"), {
+							data: JSON.stringify({
+								type: "response.completed",
+								response: {
+									id: "resp_ws_recovered",
+									status: "completed",
+									usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+								},
+							}),
+						}),
+					);
+				});
+			}
+
+			close(): void {}
+		}
+
+		const fetchMock = vi.fn(async () => {
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(encoder.encode(sse));
+						controller.close();
+					},
+				}),
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		vi.stubGlobal("WebSocket", MockWebSocket);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-5.1-codex",
+			name: "GPT-5.1 Codex",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+		};
+		const context = normalizeContext({
+			systemPrompt: "You are a helpful assistant.",
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		// Turn 1: WS fails -> falls back to SSE for initial 30s cooldown.
+		const first = await streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			sessionId: "ws-recovery-cooldown",
+			transport: "auto",
+		}).result();
+		expect(first.stopReason).toBe("stop");
+		expect(wsAttempts).toBe(1);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(getOpenAICodexWebSocketDebugStats("ws-recovery-cooldown")).toMatchObject({
+			websocketFailures: 1,
+			sseFallbacks: 1,
+			websocketFallbackActive: true,
+		});
+
+		// Turn 2 within 30s cooldown: uses SSE without probing WS.
+		await vi.advanceTimersByTimeAsync(15_000);
+		wsShouldFail = false;
+		const second = await streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			sessionId: "ws-recovery-cooldown",
+			transport: "auto",
+		}).result();
+		expect(second.stopReason).toBe("stop");
+		expect(wsAttempts).toBe(1);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+
+		// Turn 3 after 30s cooldown elapses: probes WS, succeeds, and clears fallback state.
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(getOpenAICodexWebSocketDebugStats("ws-recovery-cooldown")?.websocketFallbackActive).toBe(false);
+		const third = await streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			sessionId: "ws-recovery-cooldown",
+			transport: "auto",
+		}).result();
+		expect(third.stopReason).toBe("stop");
+		expect(wsAttempts).toBe(2);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(getOpenAICodexWebSocketDebugStats("ws-recovery-cooldown")).toMatchObject({
+			websocketFailures: 1,
+			sseFallbacks: 2,
+			websocketFallbackActive: false,
+		});
+
+		// Turn 4 keeps using WS directly.
+		const fourth = await streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			sessionId: "ws-recovery-cooldown",
+			transport: "auto",
+		}).result();
+		expect(fourth.stopReason).toBe("stop");
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("exponentially backs off websocket retries up to 300s and resets after recovery", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(2_000_000);
+		const token = mockToken();
+		const encoder = new TextEncoder();
+		const sse = buildSSEPayload({ status: "completed" });
+		let wsAttempts = 0;
+		let wsShouldFail = true;
+
+		class MockWebSocket extends EventTarget {
+			static OPEN = 1;
+			readyState = MockWebSocket.OPEN;
+
+			constructor() {
+				super();
+				wsAttempts++;
+				queueMicrotask(() => {
+					if (wsShouldFail) {
+						this.dispatchEvent(new Event("error"));
+						return;
+					}
+					this.dispatchEvent(new Event("open"));
+				});
+			}
+
+			send(): void {
+				if (wsShouldFail) {
+					queueMicrotask(() => {
+						this.dispatchEvent(new Event("error"));
+					});
+					return;
+				}
+				queueMicrotask(() => {
+					this.dispatchEvent(
+						Object.assign(new Event("message"), {
+							data: JSON.stringify({
+								type: "response.completed",
+								response: {
+									id: "resp_ws_reset",
+									status: "completed",
+									usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+								},
+							}),
+						}),
+					);
+				});
+			}
+
+			close(): void {}
+		}
+
+		const fetchMock = vi.fn(async () => {
+			return new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(encoder.encode(sse));
+						controller.close();
+					},
+				}),
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		vi.stubGlobal("WebSocket", MockWebSocket);
+		vi.stubGlobal("fetch", fetchMock);
+
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-5.1-codex",
+			name: "GPT-5.1 Codex",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+		};
+		const context = normalizeContext({
+			systemPrompt: "You are a helpful assistant.",
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const runTurn = () =>
+			streamOpenAICodexResponses(model, context, {
+				apiKey: token,
+				sessionId: "ws-backoff-cap",
+				transport: "auto",
+			}).result();
+
+		// Failure 1 -> 30s cooldown, failure 2 -> 60s, failure 3 -> 120s, failure 4 -> 240s, failure 5 -> 300s cap.
+		await runTurn();
+		expect(wsAttempts).toBe(1);
+
+		await vi.advanceTimersByTimeAsync(30_000);
+		await runTurn();
+		expect(wsAttempts).toBe(2);
+
+		// At +30s (inside 60s window), WS is skipped.
+		await vi.advanceTimersByTimeAsync(30_000);
+		await runTurn();
+		expect(wsAttempts).toBe(2);
+
+		await vi.advanceTimersByTimeAsync(30_000);
+		await runTurn();
+		expect(wsAttempts).toBe(3);
+
+		await vi.advanceTimersByTimeAsync(120_000);
+		await runTurn();
+		expect(wsAttempts).toBe(4);
+
+		await vi.advanceTimersByTimeAsync(240_000);
+		await runTurn();
+		expect(wsAttempts).toBe(5);
+
+		// Failure 5 capped at 300s: at +299s WS is still skipped; at +300s it probes again.
+		await vi.advanceTimersByTimeAsync(299_000);
+		await runTurn();
+		expect(wsAttempts).toBe(5);
+
+		wsShouldFail = false;
+		await vi.advanceTimersByTimeAsync(1_000);
+		await runTurn();
+		expect(wsAttempts).toBe(6);
+
+		// After recovery, a later failure on the cached socket triggers fallback and restarts from the 30s cooldown.
+		wsShouldFail = true;
+		await runTurn();
+		expect(wsAttempts).toBe(6);
+		expect(getOpenAICodexWebSocketDebugStats("ws-backoff-cap")).toMatchObject({
+			websocketFailures: 6,
+			websocketFallbackActive: true,
+		});
+		await vi.advanceTimersByTimeAsync(30_000);
+		await runTurn();
+		expect(wsAttempts).toBe(7);
+	});
 });
